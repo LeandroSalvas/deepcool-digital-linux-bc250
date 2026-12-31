@@ -24,7 +24,10 @@ OPÇÕES:
     -f, --fahrenheit            Exibe temperaturas em °F em vez de °C
         --fan <LABEL>           Prioriza fan cujo label contenha <LABEL> (ex.: \"Pump Fan\", \"CPU Fan\")
     -h, --help                  Mostra esta ajuda
+    -V, --version               Mostra a versão e sai
 ";
+
+pub const VERSION_TEXT: &str = concat!("deepcool-digital-linux ", env!("CARGO_PKG_VERSION"), "\n");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -85,6 +88,7 @@ impl Default for Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliError {
     Help,
+    Version,
     Invalid(String),
 }
 
@@ -92,6 +96,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Help => f.write_str(HELP_TEXT),
+            Self::Version => f.write_str(VERSION_TEXT),
             Self::Invalid(msg) => write!(f, "{msg}\n\n{HELP_TEXT}"),
         }
     }
@@ -121,6 +126,7 @@ where
         let a = arg.as_ref();
         match a {
             "-h" | "--help" => return Err(CliError::Help),
+            "-V" | "--version" => return Err(CliError::Version),
             "-m" | "--mode" => {
                 let val = it
                     .next()
@@ -260,6 +266,15 @@ mod tests {
         assert_eq!(parse_from(["-h"]), Err(CliError::Help));
         assert_eq!(parse_from(["--help"]), Err(CliError::Help));
         assert_eq!(parse_from(["-m", "gpu", "--help"]), Err(CliError::Help));
+    }
+
+    #[test]
+    fn version_flag_returns_version_variant() {
+        assert_eq!(parse_from(["-V"]), Err(CliError::Version));
+        assert_eq!(parse_from(["--version"]), Err(CliError::Version));
+        assert_eq!(parse_from(["-m", "gpu", "-V"]), Err(CliError::Version));
+        assert_eq!(VERSION_TEXT, format!("deepcool-digital-linux {}\n", env!("CARGO_PKG_VERSION")));
+        assert_eq!(format!("{}", CliError::Version), VERSION_TEXT);
     }
 
     #[test]

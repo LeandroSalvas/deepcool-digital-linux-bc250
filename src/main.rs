@@ -165,6 +165,10 @@ fn main() -> ExitCode {
             print!("{}", cli::HELP_TEXT);
             return ExitCode::SUCCESS;
         }
+        Err(CliError::Version) => {
+            print!("{}", cli::VERSION_TEXT);
+            return ExitCode::SUCCESS;
+        }
         Err(err @ CliError::Invalid(_)) => {
             eprintln!("{err}");
             return ExitCode::from(2);

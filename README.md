@@ -150,6 +150,7 @@ Exemplos:
 | `-f, --fahrenheit` | — | desligado | Exibe °F (`D9=1`), convertendo só na serialização |
 | `--fan` | label não vazio | auto | Força um canal de fan específico pelo `*_label` (ex.: `"Pump Fan"`) |
 | `-h, --help` | — | — | Imprime ajuda e sai com código `0` |
+| `-V, --version` | — | — | Imprime a versão (ex.: `deepcool-digital-linux 1.0.0`) e sai com código `0` |
 
 Argumentos inválidos ou fora da faixa saem com **código `2`** e mensagem explicativa (sem panic).
 O parser aceita apenas `--flag valor` (não usa `--flag=valor`).
@@ -220,7 +221,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-São **61 testes unitários** cobrindo parser de CLI, layout/checksum dos pacotes de 64 bytes, dirty-check,
+São **62 testes unitários** cobrindo parser de CLI, layout/checksum dos pacotes de 64 bytes, dirty-check,
 backoff, classificação de erros USB, descoberta/escolha de fan/canais, anti-wedge `797` do VRM, parsing
 de `/proc/stat` e `/proc/meminfo` e sinais com self-pipe.
 
