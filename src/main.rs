@@ -1,476 +1,188 @@
-mod devices;
-mod monitor;
-mod utils;
+//! Daemon dedicado para AMD BC-250 + DeepCool CH270 (`3633:0016`).
+//!
+//! Garantias do loop principal:
+//! - Zero alocação de heap por ciclo (sensores via `pread` em FDs pré-abertos, buffers na stack).
+//! - Zero `panic`/`unwrap`/`expect` em produção; `Result`/`Option` com fallback seguro.
+//! - Zero `join` bloqueante em threads de I/O (USB `write()` pode bloquear até 5s no kernel).
+//! - `SIGINT`/`SIGTERM` acordam `poll` via self-pipe e retornam `ExitCode` normalmente de `main`.
 
-use colored::*;
-use devices::*;
-use hidapi::HidApi;
-use monitor::{cpu, gpu};
-use std::process::exit;
-use utils::{args::Args, status::*};
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-/// Common warning checks for command arguments.
-mod common_warnings {
-    use crate::{devices::Mode, utils::args::Args, warning};
+mod cli;
+mod protocol;
+mod sensors;
+mod signals;
+mod sysutil;
+mod usb;
 
-    pub fn mode_change(args: &Args) {
-        if args.mode != Mode::Default {
-            warning!("Display mode cannot be changed, value will be ignored");
-        }
+use std::process::ExitCode;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+
+use cli::{CliError, Config, Mode};
+use protocol::{AutoRotator, Page};
+
+/// Intervalo máximo de espera em `poll` do loop principal (responsividade de shutdown e rotação).
+const MAIN_POLL_MAX: Duration = Duration::from_millis(50);
+
+fn poll_timeout_ms_ceil(d: Duration) -> libc::c_int {
+    if d.is_zero() {
+        return 0;
     }
-
-    pub fn secondary_mode(args: &Args) {
-        if args.secondary != Mode::Default {
-            warning!("Secondary display mode is not supported, value will be ignored");
-        }
-    }
-
-    pub fn fahrenheit(args: &Args) {
-        if args.fahrenheit {
-            warning!("Displaying ˚F is not supported, value will be ignored");
-        }
-    }
-
-    pub fn alarm(args: &Args) {
-        if args.alarm {
-            warning!("Alarm is not supported, value will be ignored");
-        }
-    }
-
-    pub fn alarm_hardcoded(args: &Args) {
-        if args.alarm {
-            warning!("The alarm is hard-coded in your device, value will be ignored");
-        }
-    }
-
-    pub fn rotate(args: &Args) {
-        if args.rotate > 0 {
-            warning!("Display rotation is not supported, value will be ignored");
-        }
-    }
-
-    pub fn lead_zeros(args: &Args) {
-        if args.lead_zeros {
-            warning!("Displaying leading zeros is not supported, value will be ignored");
-        }
-    }
+    let micros = d.as_micros().saturating_add(999) / 1000;
+    let capped = micros.min(u128::from(u32::MAX));
+    libc::c_int::try_from(capped).unwrap_or(50).max(1)
 }
 
-fn main() {
-    // Read args
-    let args = Args::read();
-    println!("--- Deepcool Digital Linux ---");
+fn run(cfg: Config) -> ExitCode {
+    let stop = Arc::new(AtomicBool::new(false));
 
-    // Find dedicated or integrated GPU
-    let pci_device = {
-        // Get list of GPUs
-        let gpus = gpu::pci::get_gpu_list();
-        if gpus.is_empty() {
-            None
-        } else {
-            match args.gpuid {
-                // Look for the nth GPU of the specified vendor
-                Some((vendor, id)) => {
-                    let mut nth = 1;
-                    let mut device = None;
-                    if id > 0 {
-                        // Match dedicated GPU
-                        for gpu in gpus.iter() {
-                            if gpu.vendor == vendor && gpu.bus > 0 {
-                                if nth == id { device = Some(gpu.clone()); break; }
-                                else { nth += 1; }
-                            }
-                        }
-                    } else {
-                        // Match integrated (first) GPU
-                        let first_gpu = gpus.first().unwrap();
-                        if first_gpu.vendor == vendor && first_gpu.bus == 0 { device = Some(first_gpu.clone()) }
-                    }
-                    device.or_else(|| { error!("No GPU was found with the specified GPUID"); exit(1) })
-                },
-                // Find the first dedicated GPU if present; otherwise, use the iGPU
-                None => gpus.iter().find(|gpu| gpu.bus > 0).cloned().or_else(|| gpus.first().cloned()),
-            }
+    let sig_guard = match signals::SignalGuard::install(Arc::clone(&stop)) {
+        Ok(g) => g,
+        Err(err) => {
+            eprintln!("erro: não foi possível instalar tratamento de sinais ({err})");
+            return ExitCode::from(1);
         }
     };
 
-    // Display CPU and GPU name
-    match cpu::get_name() {
-        Some(cpu_name) => println!("CPU MON.: {}", cpu_name.bright_green()),
-        None => println!("CPU MON.: {}", "Unknown CPU".bright_green()),
-    }
-    match &pci_device {
-        Some(gpu) => println!("GPU MON.: {}", gpu.name.bright_green()),
-        None => println!("GPU MON.: {}", "none".bright_black()),
+    // Worker VRM lento (I²C de 15–35ms fora do loop principal) + leitura inicial síncrona.
+    let vrm = sensors::vrm::spawn_vrm_worker(Arc::clone(&stop));
+
+    // Hub rápido: descobre hwmon por `name`/label, pré-abre FDs e aquece baselines.
+    let mut hub = sensors::SensorHub::new(cfg.fan_label.clone());
+    hub.prime(&vrm);
+    let mut metrics = hub.sample(&vrm);
+
+    let mut rotator = AutoRotator::new();
+    let mut current_page: Page = match cfg.mode.fixed_page() {
+        Some(p) => p,
+        None => rotator.current(),
     };
-    println!("-----");
 
-    // Find DeepCool device
-    let api = HidApi::new().unwrap_or_else(|err| {
-        error!(err);
-        exit(1);
-    });
-    let mut product_id = 0;
-    for device in api.device_list() {
-        if device.vendor_id() == DEFAULT_VENDOR_ID {
-            if args.pid == 0 || device.product_id() == args.pid {
-                product_id = device.product_id();
-                println!("Device found: {}", device.product_string().unwrap().bright_green());
-                break;
-            }
-        } else if device.vendor_id() == CH510_VENDOR_ID && device.product_id() == CH510_PRODUCT_ID {
-            if args.pid == 0 || device.product_id() == args.pid {
-                product_id = device.product_id();
-                println!("Device found: {}", "CH510-MESH-DIGITAL".bright_green());
-                break;
-            }
+    let initial_packet = protocol::build_packet(current_page, &metrics, cfg.fahrenheit);
+    let shared = Arc::new(usb::SharedPacket::new(initial_packet));
+
+    // A thread escritora USB roda em background; NÃO fazemos `join` no shutdown porque
+    // `write()` pode estar bloqueado em transação USB no kernel (até 5s). Ao retornar de
+    // `main`, o runtime encerra o processo (`exit_group`) fechando todos os FDs atomicamente.
+    let usb_thread = match usb::spawn_usb_writer(Arc::clone(&shared), cfg.keepalive, Arc::clone(&stop)) {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("erro fatal: não foi possível criar thread USB ({err})");
+            stop.store(true, Ordering::Release);
+            drop(sig_guard);
+            return ExitCode::from(1);
         }
-    }
-    if product_id == 0 {
-        if args.pid > 0 {
-            error!("No DeepCool device was found with the specified PID");
+    };
+
+    eprintln!(
+        "bc250-ch270: iniciado (modo={:?}, update={}ms, página={}s, keepalive={}s, °{})",
+        cfg.mode,
+        cfg.update.as_millis(),
+        cfg.page_interval.as_secs(),
+        cfg.keepalive.as_secs(),
+        if cfg.fahrenheit { "F" } else { "C" }
+    );
+
+    let mut last_sensor_at = Instant::now();
+    let mut page_since = Instant::now();
+
+    loop {
+        // 1. Aguarda evento de sinal ou timeout curto via `poll` (bloqueio no kernel, zero spin).
+        let now = Instant::now();
+        let until_sensor = cfg.update.saturating_sub(now.saturating_duration_since(last_sensor_at));
+        let until_page = if cfg.mode == Mode::Auto {
+            cfg.page_interval
+                .saturating_sub(now.saturating_duration_since(page_since))
         } else {
-            error!("No DeepCool device was found");
+            MAIN_POLL_MAX
+        };
+        let wait = until_sensor.min(until_page).min(MAIN_POLL_MAX);
+
+        let mut pfd = libc::pollfd {
+            fd: sig_guard.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pfd é um pollfd único válido na stack, com fd pertencente a sig_guard.
+        unsafe {
+            libc::poll(&mut pfd, 1, poll_timeout_ms_ceil(wait));
         }
-        exit(1);
+
+        // 2. Ordem correta do self-pipe: drena o pipe primeiro, depois lê a flag atômica.
+        sig_guard.drain();
+        if sig_guard.should_stop() || stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let now = Instant::now();
+        let mut should_publish = false;
+
+        // 3. Rotação de páginas no modo `auto` (avança por tempo monotônico decorrido).
+        if cfg.mode.fixed_page().is_none() {
+            let elapsed = now.saturating_duration_since(page_since);
+            if elapsed >= cfg.page_interval {
+                let (next_page, remainder) = rotator.advance(elapsed, cfg.page_interval);
+                if next_page != current_page {
+                    current_page = next_page;
+                    should_publish = true;
+                }
+                page_since = now.checked_sub(remainder).unwrap_or(now);
+            }
+        }
+
+        // 4. Atualização periódica de sensores rápidos (sem alocação, sem I²C lento).
+        if now.saturating_duration_since(last_sensor_at) >= cfg.update {
+            metrics = hub.sample(&vrm);
+            last_sensor_at = now;
+            should_publish = true;
+        }
+
+        // 5. Publica no slot da thread USB (dirty-check e keepalive acontecem na thread escritora).
+        if should_publish {
+            let packet = protocol::build_packet(current_page, &metrics, cfg.fahrenheit);
+            shared.publish(packet);
+        }
     }
 
-    // Initialize CPU & GPU monitoring
-    let cpu = cpu::Cpu::new();
-    let gpu = gpu::Gpu::new(pci_device);
-    println!("CPU POWER: {}", cpu.power_source().bright_cyan());
+    // Desligamento gracioso e determinístico:
+    // - Sinaliza `stop` para worker VRM e thread USB saírem no próximo ponto seguro.
+    // - Desregistra handlers de sinal (restaura disposição padrão) e fecha o pipe via RAII.
+    // - Descarta `JoinHandle` da thread USB (detach não-bloqueante) em vez de `join` infinito.
+    stop.store(true, Ordering::Release);
+    drop(sig_guard);
+    drop(usb_thread);
+    ExitCode::SUCCESS
+}
 
-    // Connect to device and send datastream
-    match product_id {
-        // AK Series
-        1..=4 => {
-            println!("Supported modes: {} [default: {}]", "auto cpu_temp cpu_usage".bold(), ak_series::DEFAULT_MODE.symbol());
-            // Connect to device
-            let mut ak_device = ak_series::Display::new(cpu, &args.mode, args.update, args.fahrenheit, args.alarm);
-            // Print current configuration & warnings
-            print_device_status(
-                &ak_device.mode,
-                None,
-                None,
-                None,
-                if args.fahrenheit { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius },
-                Alarm {
-                    state: if args.alarm { AlarmState::On } else { AlarmState::Off },
-                    temp_limit: if args.fahrenheit {
-                        ak_series::TEMP_LIMIT_F
-                    } else {
-                        ak_series::TEMP_LIMIT_C
-                    },
-                    temp_warning: 0,
-                },
-                args.update,
-            );
-            common_warnings::secondary_mode(&args);
-            common_warnings::rotate(&args);
-            common_warnings::lead_zeros(&args);
-            // Display loop
-            ak_device.run(&api, DEFAULT_VENDOR_ID, product_id);
+fn main() -> ExitCode {
+    let cfg = match cli::parse_from(std::env::args().skip(1)) {
+        Ok(cfg) => cfg,
+        Err(CliError::Help) => {
+            print!("{}", cli::HELP_TEXT);
+            return ExitCode::SUCCESS;
         }
-        // LS Series
-        6 => {
-            println!("Supported modes: {} [default: {}]", "auto cpu_temp cpu_power".bold(), ls_series::DEFAULT_MODE.symbol());
-            // Connect to device
-            let ls_device = ls_series::Display::new(cpu, &args.mode, args.update, args.fahrenheit, args.alarm);
-            // Print current configuration & warnings
-            print_device_status(
-                &ls_device.mode,
-                None,
-                None,
-                None,
-                if args.fahrenheit { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius },
-                Alarm {
-                    state: if args.alarm { AlarmState::On } else { AlarmState::Off },
-                    temp_limit: if args.fahrenheit {
-                        ls_series::TEMP_LIMIT_F
-                    } else {
-                        ls_series::TEMP_LIMIT_C
-                    },
-                    temp_warning: 0,
-                },
-                args.update,
-            );
-            common_warnings::secondary_mode(&args);
-            common_warnings::rotate(&args);
-            common_warnings::lead_zeros(&args);
-            // Display loop
-            ls_device.run(&api, DEFAULT_VENDOR_ID, product_id);
+        Err(err @ CliError::Invalid(_)) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
         }
-        // AG Series
-        8 => {
-            println!("Supported modes: {} [default: {}]", "auto cpu_temp cpu_usage".bold(), ag_series::DEFAULT_MODE.symbol());
-            // Connect to device
-            let ag_device = ag_series::Display::new(cpu, &args.mode, args.update, args.alarm);
-            // Print current configuration & warnings
-            print_device_status(
-                &ag_device.mode,
-                None,
-                None,
-                None,
-                TemperatureUnit::Celsius,
-                Alarm {
-                    state: if args.alarm { AlarmState::On } else { AlarmState::Off },
-                    temp_limit: ag_series::TEMP_LIMIT_C,
-                    temp_warning: 0,
-                },
-                args.update,
-            );
-            common_warnings::secondary_mode(&args);
-            common_warnings::fahrenheit(&args);
-            common_warnings::rotate(&args);
-            common_warnings::lead_zeros(&args);
-            // Display loop
-            ag_device.run(&api, DEFAULT_VENDOR_ID, product_id);
-        }
-        // LD Series
-        10 => {
-            println!("Supported modes: {}", "auto".bold());
-            // Connect to device
-            let ld_device = ld_series::Display::new(cpu, args.update, args.fahrenheit, args.lead_zeros);
-            // Print current configuration & warnings
-            print_device_status(
-                &ld_series::DEFAULT_MODE,
-                None,
-                None,
-                Some(args.lead_zeros),
-                if args.fahrenheit { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius },
-                Alarm {
-                    state: AlarmState::Auto,
-                    temp_limit: if args.fahrenheit {
-                        ld_series::TEMP_LIMIT_F
-                    } else {
-                        ld_series::TEMP_LIMIT_C
-                    },
-                    temp_warning: 0,
-                },
-                args.update,
-            );
-            common_warnings::mode_change(&args);
-            common_warnings::secondary_mode(&args);
-            common_warnings::alarm_hardcoded(&args);
-            common_warnings::rotate(&args);
-            // Display loop
-            ld_device.run(&api, DEFAULT_VENDOR_ID, product_id);
-        }
-        // LP Series
-        12 => {
-            println!(
-                "Supported modes: {} [default: {}]",
-                "cpu_usage cpu_temp cpu_power gpu_usage gpu_temp gpu_power".bold(),
-                lp_series::DEFAULT_MODE.symbol()
-            );
-            println!(
-                "Supported secondary: {}",
-                "cpu_usage cpu_temp cpu_power gpu_usage gpu_temp gpu_power".bold()
-            );
-            // Connect to device
-            let lp_device = lp_series::Display::new(cpu, gpu, &args.mode, &args.secondary, args.update, args.fahrenheit, args.rotate);
-            // Print current configuration & warnings
-            print_device_status(
-                &lp_device.mode,
-                lp_device.secondary.as_ref(),
-                Some(args.rotate),
-                None,
-                if args.fahrenheit { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius },
-                Alarm { state: AlarmState::NotSupported, temp_limit: 0, temp_warning: 0 },
-                args.update,
-            );
-            common_warnings::alarm(&args);
-            common_warnings::lead_zeros(&args);
-            // Display loop
-            lp_device.run(&api, DEFAULT_VENDOR_ID, product_id);
-        }
-        // LQ Series & ASSASSIN IV & AK G2 Series & AK700
-        13 | 15 | 31 | 41 | 42 | 43 | 44 => {
-            println!("Supported modes: {}", "auto".bold());
-            // Connect to device
-            let lq_device = devices::lq_series::Display::new(cpu, args.update, args.fahrenheit);
-            // Print current configuration & warnings
-            print_device_status(
-                &lq_series::DEFAULT_MODE,
-                None,
-                None,
-                None,
-                if args.fahrenheit { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius },
-                Alarm {
-                    state: AlarmState::Auto,
-                    temp_limit: if args.fahrenheit {
-                        lq_series::TEMP_LIMIT_F
-                    } else {
-                        lq_series::TEMP_LIMIT_C
-                    },
-                    temp_warning: if args.fahrenheit {
-                        lq_series::TEMP_WARNING_F
-                    } else {
-                        lq_series::TEMP_WARNING_C
-                    },
-                },
-                args.update,
-            );
-            common_warnings::mode_change(&args);
-            common_warnings::secondary_mode(&args);
-            common_warnings::alarm_hardcoded(&args);
-            common_warnings::rotate(&args);
-            common_warnings::lead_zeros(&args);
-            // Display loop
-            lq_device.run(&api, DEFAULT_VENDOR_ID, product_id);
-        }
-        // AK400 PRO
-        16 => {
-            println!("Supported modes: {}", "auto".bold());
-            // Connect to device
-            let ak400_pro = devices::ak400_pro::Display::new(cpu, args.update, args.fahrenheit);
-            // Print current configuration & warnings
-            print_device_status(
-                &ak400_pro::DEFAULT_MODE,
-                None,
-                None,
-                None,
-                if args.fahrenheit { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius },
-                Alarm {
-                    state: AlarmState::Auto,
-                    temp_limit: if args.fahrenheit {
-                        ak400_pro::TEMP_LIMIT_F
-                    } else {
-                        ak400_pro::TEMP_LIMIT_C
-                    },
-                    temp_warning: if args.fahrenheit {
-                        ak400_pro::TEMP_WARNING_F
-                    } else {
-                        ak400_pro::TEMP_WARNING_C
-                    },
-                },
-                args.update,
-            );
-            common_warnings::mode_change(&args);
-            common_warnings::secondary_mode(&args);
-            common_warnings::alarm_hardcoded(&args);
-            common_warnings::rotate(&args);
-            common_warnings::lead_zeros(&args);
-            // Display loop
-            ak400_pro.run(&api, DEFAULT_VENDOR_ID, product_id);
-        }
-        // AK500 / AK620 PRO
-        17 | 18 => {
-            println!("Supported modes: {}", "auto".bold());
-            // Connect to device
-            let ak620_pro = devices::ak620_pro::Display::new(cpu, args.update, args.fahrenheit);
-            // Print current configuration & warnings
-            print_device_status(
-                &ak620_pro::DEFAULT_MODE,
-                None,
-                None,
-                None,
-                if args.fahrenheit { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius },
-                Alarm {
-                    state: AlarmState::Auto,
-                    temp_limit: if args.fahrenheit {
-                        ak620_pro::TEMP_LIMIT_F
-                    } else {
-                        ak620_pro::TEMP_LIMIT_C
-                    },
-                    temp_warning: if args.fahrenheit {
-                        ak620_pro::TEMP_WARNING_F
-                    } else {
-                        ak620_pro::TEMP_WARNING_C
-                    },
-                },
-                args.update,
-            );
-            common_warnings::mode_change(&args);
-            common_warnings::secondary_mode(&args);
-            common_warnings::alarm_hardcoded(&args);
-            common_warnings::rotate(&args);
-            common_warnings::lead_zeros(&args);
-            // Display loop
-            ak620_pro.run(&api, DEFAULT_VENDOR_ID, product_id);
-        }
-        // CH170 | CH270 | CH690
-        19 | 22 | 27 => {
-            println!(
-                "Supported modes: {} {} {} {} [default: {}]",
-                "auto cpu_freq".bold(),
-                "cpu_fan".bright_black().strikethrough(),
-                "gpu".bold(),
-                "psu".bright_black().strikethrough(),
-                ch_series_gen2::DEFAULT_MODE.symbol()
-            );
-            // Connect to device
-            let ch_gen2_device = ch_series_gen2::Display::new(cpu, gpu, &args.mode, args.update, args.fahrenheit);
-            // Print current configuration & warnings
-            print_device_status(
-                &ch_gen2_device.mode,
-                None,
-                None,
-                None,
-                if args.fahrenheit { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius },
-                Alarm { state: AlarmState::NotSupported, temp_limit: 0, temp_warning: 0 },
-                args.update,
-            );
-            common_warnings::secondary_mode(&args);
-            common_warnings::alarm(&args);
-            common_warnings::rotate(&args);
-            common_warnings::lead_zeros(&args);
-            // Display loop
-            ch_gen2_device.run(&api, DEFAULT_VENDOR_ID, product_id);
-        }
-        // CH Series & MORPHEUS
-        5 | 7 | 21 => {
-            println!("Supported modes: {} [default: {}]", "auto cpu_temp cpu_usage".bold(), ch_series::DEFAULT_MODE.symbol());
-            println!("Supported secondary: {}", "gpu_temp gpu_usage".bold());
-            // Connect to device
-            let ch_device = ch_series::Display::new(cpu, gpu, &args.mode, &args.secondary, args.update, args.fahrenheit);
-            // Print current configuration & warnings
-            print_device_status(
-                &ch_device.mode,
-                Some(&ch_device.secondary),
-                None,
-                None,
-                if args.fahrenheit { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius },
-                Alarm { state: AlarmState::NotSupported, temp_limit: 0, temp_warning: 0 },
-                args.update,
-            );
-            common_warnings::alarm(&args);
-            common_warnings::rotate(&args);
-            common_warnings::lead_zeros(&args);
-            // Display loop
-            ch_device.run(&api, DEFAULT_VENDOR_ID, product_id);
-        }
-        // CH510
-        CH510_PRODUCT_ID => {
-            println!("Supported modes: {} [default: {}]", "cpu gpu".bold(), ch510::DEFAULT_MODE.symbol());
-            // Connect to device
-            let ch510 = ch510::Display::new(cpu, gpu, &args.mode, args.update, args.fahrenheit);
-            // Print current configuration & warnings
-            print_device_status(
-                &ch510.mode,
-                None,
-                None,
-                None,
-                if args.fahrenheit { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius },
-                Alarm { state: AlarmState::NotSupported, temp_limit: 0, temp_warning: 0 },
-                args.update,
-            );
-            common_warnings::secondary_mode(&args);
-            common_warnings::alarm(&args);
-            common_warnings::rotate(&args);
-            common_warnings::lead_zeros(&args);
-            // Display loop
-            ch510.run(&api, CH510_VENDOR_ID, product_id);
-        }
-        _ => {
-            println!("Device not yet supported!");
-            println!("\nPlease create an issue on GitHub providing your device name and the following information:");
-            let device = api.open(DEFAULT_VENDOR_ID, product_id).unwrap_or_else(|_| device_error());
-            let info = device.get_device_info().unwrap();
-            println!("Vendor ID: {}", info.vendor_id().to_string().bright_cyan());
-            println!("Device ID: {}", info.product_id().to_string().bright_cyan());
-            println!("Vendor name: {}", info.manufacturer_string().unwrap().bright_cyan());
-            println!("Device name: {}", info.product_string().unwrap().bright_cyan());
-        }
+    };
+    run(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_timeout_conversion_rounds_up_and_clamps_minimum() {
+        assert_eq!(poll_timeout_ms_ceil(Duration::ZERO), 0);
+        assert_eq!(poll_timeout_ms_ceil(Duration::from_micros(1)), 1);
+        assert_eq!(poll_timeout_ms_ceil(Duration::from_micros(1000)), 1);
+        assert_eq!(poll_timeout_ms_ceil(Duration::from_micros(1001)), 2);
+        assert_eq!(poll_timeout_ms_ceil(Duration::from_millis(50)), 50);
     }
 }

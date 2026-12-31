@@ -1,0 +1,3 @@
+# DeepCool CH270 DIGITAL (USB HID VID 3633, PID 0016) — acesso sem root via grupo deepcool.
+# Sem filtro ACTION: aplica tanto em "add" quanto em "udevadm trigger" (change) sem exigir replug.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3633", ATTRS{idProduct}=="0016", GROUP="deepcool", MODE="0660", TAG+="uaccess"

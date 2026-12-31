@@ -1,0 +1,47 @@
+[Unit]
+Description=DeepCool CH270 digital display daemon (AMD BC-250)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=deepcool
+Group=deepcool
+ExecStart=/usr/local/bin/deepcool-digital-linux -m auto -u 1000 --page-interval 5 --keepalive 5
+Restart=always
+RestartSec=3s
+TimeoutStopSec=8s
+KillSignal=SIGTERM
+FinalKillSignal=SIGKILL
+
+# Limites de recursos.
+# CPUWeight=10 (e nao CPUQuota baixo) preserva fatias contiguas para transacoes SMBus/I2C.
+CPUWeight=10
+MemoryMax=32M
+TasksMax=16
+LimitNOFILE=128
+
+# Hardening compativel com leitura de sysfs/procfs e escrita exclusiva em /dev/hidrawN.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=char-hidraw rw
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=none
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
