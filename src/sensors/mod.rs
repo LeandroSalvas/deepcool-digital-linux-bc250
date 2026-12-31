@@ -1,8 +1,8 @@
 //! Hub de telemetria rápida da AMD BC-250 (loop principal sem alocações).
 
-pub mod hwmon;
-pub mod io;
-pub mod vrm;
+mod hwmon;
+mod io;
+pub(crate) mod vrm;
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -54,7 +54,7 @@ impl SensorHub {
         )
     }
 
-    pub fn with_roots(
+    fn with_roots(
         hwmon_root: PathBuf,
         cpufreq_root: PathBuf,
         stat_path: PathBuf,
@@ -88,7 +88,7 @@ impl SensorHub {
     }
 
     /// Reabre todos os descritores e re-resolve `hwmonN` por `name` (fecha os FDs antigos via RAII).
-    pub fn rediscover(&mut self) {
+    fn rediscover(&mut self) {
         self.k10temp = open_k10temp_temp(&self.hwmon_root);
         self.gpu = discover_amdgpu(&self.hwmon_root);
         self.fan = discover_fan(&self.hwmon_root, self.fan_label.as_deref());

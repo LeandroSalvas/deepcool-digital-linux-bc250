@@ -114,7 +114,7 @@ fn run(cfg: Config) -> ExitCode {
 
         // 2. Ordem correta do self-pipe: drena o pipe primeiro, depois lê a flag atômica.
         sig_guard.drain();
-        if sig_guard.should_stop() || stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
 

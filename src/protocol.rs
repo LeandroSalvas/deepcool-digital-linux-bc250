@@ -28,7 +28,7 @@ pub enum Page {
 }
 
 impl Page {
-    pub const fn code(self) -> u8 {
+    const fn code(self) -> u8 {
         match self {
             Self::CpuFreq => 2,
             Self::CpuFan => 3,
@@ -129,7 +129,7 @@ fn put_f32(data: &mut [u8; REPORT_LEN], offset: usize, value: f32) {
 }
 
 /// Soma `D1..=D39` módulo 256 (`wrapping_add` em `u8` é exatamente `sum % 256`).
-pub fn checksum(data: &[u8; REPORT_LEN]) -> u8 {
+fn checksum(data: &[u8; REPORT_LEN]) -> u8 {
     data.get(1..=39)
         .unwrap_or(&[])
         .iter()

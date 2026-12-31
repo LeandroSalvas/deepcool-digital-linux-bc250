@@ -29,7 +29,7 @@ const NONE_TEMP_MC: i32 = i32::MIN;
 const NONE_POWER_MW: i32 = -1;
 const VRM_INTERVAL: Duration = Duration::from_secs(2);
 
-pub fn valid_vrm_temp_mc(mc: i64) -> Option<i32> {
+fn valid_vrm_temp_mc(mc: i64) -> Option<i32> {
     if (1_000..=150_000).contains(&mc) {
         i32::try_from(mc).ok()
     } else {
@@ -37,7 +37,7 @@ pub fn valid_vrm_temp_mc(mc: i64) -> Option<i32> {
     }
 }
 
-pub fn valid_vrm_power_uw_to_mw(uw: u64) -> Option<i32> {
+fn valid_vrm_power_uw_to_mw(uw: u64) -> Option<i32> {
     if uw <= 250_000_000 {
         i32::try_from(uw / 1000).ok()
     } else {
@@ -45,11 +45,11 @@ pub fn valid_vrm_power_uw_to_mw(uw: u64) -> Option<i32> {
     }
 }
 
-pub fn valid_vin_mv(vin_mv: i64) -> bool {
+fn valid_vin_mv(vin_mv: i64) -> bool {
     (9_000..=14_000).contains(&vin_mv)
 }
 
-pub fn select_vrm_temp_c(cpu_mc: i32, gpu_mc: i32) -> Option<f32> {
+fn select_vrm_temp_c(cpu_mc: i32, gpu_mc: i32) -> Option<f32> {
     let a = if cpu_mc == NONE_TEMP_MC {
         None
     } else {
@@ -69,7 +69,7 @@ pub fn select_vrm_temp_c(cpu_mc: i32, gpu_mc: i32) -> Option<f32> {
     mc_to_celsius_checked(chosen, 1_000, 150_000)
 }
 
-pub fn power_mw_to_watts(mw: i32) -> Option<u32> {
+fn power_mw_to_watts(mw: i32) -> Option<u32> {
     if mw < 0 {
         return None;
     }
@@ -85,7 +85,7 @@ pub struct VrmShared {
 }
 
 impl VrmShared {
-    pub const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             cpu_temp_mc: AtomicI32::new(NONE_TEMP_MC),
             gpu_temp_mc: AtomicI32::new(NONE_TEMP_MC),

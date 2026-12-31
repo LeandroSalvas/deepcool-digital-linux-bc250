@@ -4,16 +4,12 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::{atomic::AtomicBool, Arc};
 
 use signal_hook::{flag, low_level, SigId};
 
 pub struct SignalGuard {
     read_file: File,
-    stop: Arc<AtomicBool>,
     ids: Vec<SigId>,
 }
 
@@ -41,7 +37,7 @@ impl SignalGuard {
             ids.push(low_level::pipe::register(libc::SIGTERM, write2)?);
             Ok(())
         })() {
-            Ok(()) => Ok(Self { read_file, stop, ids }),
+            Ok(()) => Ok(Self { read_file, ids }),
             Err(err) => {
                 for id in ids.drain(..) {
                     low_level::unregister(id);
@@ -55,12 +51,7 @@ impl SignalGuard {
         self.read_file.as_raw_fd()
     }
 
-    pub fn should_stop(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
-    }
-
-    /// Drena bytes pendentes do pipe (não-bloqueante) via `libc::read` para poder usar `&self`
-    /// com segurança a partir de mais de uma thread.
+    /// Drena bytes pendentes do pipe (não-bloqueante) antes de checar a flag atômica no loop principal.
     pub fn drain(&self) {
         drain_raw_fd(self.read_file.as_raw_fd());
     }
@@ -71,11 +62,10 @@ impl Drop for SignalGuard {
         for &id in &self.ids {
             low_level::unregister(id);
         }
-        self.ids.clear();
     }
 }
 
-pub fn drain_raw_fd(fd: RawFd) {
+fn drain_raw_fd(fd: RawFd) {
     let mut buf = [0u8; 128];
     loop {
         // SAFETY: fd é um descritor de pipe não-bloqueante; buf tem 128 bytes na stack.
@@ -93,13 +83,14 @@ pub fn drain_raw_fd(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     #[test]
     fn signal_guard_pipe_is_readable_on_sigterm_and_drop_unregisters() {
         let stop = Arc::new(AtomicBool::new(false));
         let guard = SignalGuard::install(Arc::clone(&stop)).expect("install signal handlers");
-        assert!(!guard.should_stop());
+        assert!(!stop.load(Ordering::Acquire));
 
         // Envia SIGTERM ao próprio processo de teste; flag deve acender e pipe ficar legível.
         signal_hook::low_level::raise(libc::SIGTERM).expect("raise SIGTERM");
@@ -114,7 +105,7 @@ mod tests {
         let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
         assert!(rc > 0);
         guard.drain();
-        assert!(guard.should_stop());
+        assert!(stop.load(Ordering::Acquire));
         drop(guard);
     }
 

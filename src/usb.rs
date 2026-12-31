@@ -27,7 +27,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::protocol::REPORT_LEN;
-use crate::sensors::hwmon::is_indexed_name;
 use crate::sysutil::{lock_unpoison, sleep_interruptible};
 
 const VID_CH270: u32 = 0x3633;
@@ -122,10 +121,15 @@ fn candidate_nodes(sysfs_root: &Path, dev_root: &Path) -> Vec<(PathBuf, PathBuf)
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !is_indexed_name(name_str, "hidraw") {
+        let Some(suffix) = name_str.strip_prefix("hidraw") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let num = name_str["hidraw".len()..].parse::<u32>().unwrap_or(u32::MAX);
+        let Ok(num) = suffix.parse::<u32>() else {
+            continue;
+        };
         let sys_dir = entry.path();
         let Ok(uevent) = fs::read_to_string(sys_dir.join("device/uevent")) else {
             continue;
@@ -470,21 +474,20 @@ fn usb_writer_loop(shared: Arc<SharedPacket>, keepalive: Duration, stop: Arc<Ato
             break;
         }
 
-        let mut next_action: Option<WriteAction> = None;
-        if let Some(file) = transport.as_mut() {
-            let packet = shared.snapshot();
-            let now = Instant::now();
-            state.maintain_stable_backoff(now);
-            next_action = Some(state.service(file, &packet, now, keepalive));
-        }
+        let Some(file) = transport.as_mut() else {
+            continue;
+        };
+        let packet = shared.snapshot();
+        let now = Instant::now();
+        state.maintain_stable_backoff(now);
 
-        match next_action {
-            Some(WriteAction::Sent) | Some(WriteAction::Skipped) | None => {}
-            Some(WriteAction::RetryNextTick) => {
+        match state.service(file, &packet, now, keepalive) {
+            WriteAction::Sent | WriteAction::Skipped => {}
+            WriteAction::RetryNextTick => {
                 // Transitório (EAGAIN/EINTR): a próxima iteração já bloqueia em poll (<=50ms),
                 // portanto não há spin nem busy-wait.
             }
-            Some(WriteAction::PermissionDenied(delay)) => {
+            WriteAction::PermissionDenied(delay) => {
                 drop(transport.take());
                 if last_log != LastLog::WritePermission {
                     eprintln!(
@@ -494,7 +497,7 @@ fn usb_writer_loop(shared: Arc<SharedPacket>, keepalive: Duration, stop: Arc<Ato
                 }
                 sleep_interruptible(delay, &stop);
             }
-            Some(WriteAction::Reconnect(delay)) => {
+            WriteAction::Reconnect(delay) => {
                 drop(transport.take());
                 if last_log != LastLog::WriteIo {
                     eprintln!(
@@ -507,8 +510,7 @@ fn usb_writer_loop(shared: Arc<SharedPacket>, keepalive: Duration, stop: Arc<Ato
             }
         }
     }
-    // `transport` (se Some) e `state` são dropados aqui, fechando o fd via RAII.
-    drop(transport);
+    // `transport` (se Some) e `state` são dropados ao sair do escopo, fechando o fd via RAII.
 }
 
 /// Cria a thread escritora USB. Em falha de `spawn` retorna `Err` para `main` tratar sem pânico.

@@ -20,7 +20,7 @@ pub fn pread_slice<'a>(file: &File, buf: &'a mut [u8]) -> io::Result<&'a [u8]> {
     }
 }
 
-pub fn trim_ascii(mut s: &[u8]) -> &[u8] {
+fn trim_ascii(mut s: &[u8]) -> &[u8] {
     while let Some((first, rest)) = s.split_first() {
         if first.is_ascii_whitespace() {
             s = rest;

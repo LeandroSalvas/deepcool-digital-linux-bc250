@@ -13,11 +13,11 @@ pub const CPUFREQ_ROOT: &str = "/sys/devices/system/cpu/cpufreq";
 
 /// Arquivo previamente aberto para leituras repetidas via `pread` (sem `open` por ciclo).
 pub struct FileSensor {
-    pub file: File,
+    file: File,
 }
 
 impl FileSensor {
-    pub fn from_path(path: PathBuf) -> Option<Self> {
+    fn from_path(path: PathBuf) -> Option<Self> {
         File::open(&path).ok().map(|file| Self { file })
     }
 
@@ -36,7 +36,7 @@ impl FileSensor {
     }
 }
 
-pub fn is_indexed_name(name: &str, prefix: &str) -> bool {
+fn is_indexed_name(name: &str, prefix: &str) -> bool {
     match name.strip_prefix(prefix) {
         Some(suffix) => !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()),
         None => false,
@@ -185,7 +185,7 @@ pub fn discover_amdgpu(root: &Path) -> AmdGpuSensors {
 /// 3. `Pump Fan` com RPM > 0;
 /// 4. Qualquer fan com RPM > 0 (maior RPM);
 /// 5. Fallback: `CPU Fan` (mesmo em 0), `Pump Fan`, ou menor índice existente.
-pub fn choose_fan(fans: &[(u32, String, u64)], preferred_label: Option<&str>) -> Option<u32> {
+fn choose_fan(fans: &[(u32, String, u64)], preferred_label: Option<&str>) -> Option<u32> {
     if fans.is_empty() {
         return None;
     }

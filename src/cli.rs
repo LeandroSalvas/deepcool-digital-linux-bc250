@@ -36,7 +36,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn from_symbol(s: &str) -> Option<Self> {
+    fn from_symbol(s: &str) -> Option<Self> {
         match s {
             "auto" => Some(Self::Auto),
             "cpu" | "cpu_freq" => Some(Self::Cpu),
@@ -96,8 +96,6 @@ impl fmt::Display for CliError {
         }
     }
 }
-
-impl std::error::Error for CliError {}
 
 fn parse_bounded_u64(value: &str, min: u64, max: u64, flag: &str) -> Result<u64, CliError> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
